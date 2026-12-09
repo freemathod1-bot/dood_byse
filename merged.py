@@ -107,6 +107,15 @@ BYSE_ALIASES = {
 }
 BYSE_CANONICAL = "bysejikuar.com"
 
+VIDARA_ORIGIN = "https://vidara.so"
+LULU_ORIGIN = "https://lulustream.com"
+VIDARA_RE = re.compile(r"vidara\.so/(?:v|e)/([A-Za-z0-9_-]{6,32})", re.IGNORECASE)
+LULU_RE = re.compile(
+    r"(?:lulustream\.com|lplaygo\.com|luluvdo\.com|lulu\.st)/(?:e|d|v)/([A-Za-z0-9_-]{6,32})",
+    re.IGNORECASE,
+)
+DIRECT_MEDIA_RE = re.compile(r"^https?://.+\.(?:m3u8|mp4|webm)(?:$|[?#])", re.IGNORECASE)
+
 LOCAL_DB_FILE = os.getenv("DATABASE_FILE", "custom_merged_data.json")
 DB_URL = os.getenv(
     "DB_URL",
@@ -220,21 +229,34 @@ def detect_provider(url_or_id: str, explicit: str = "") -> str:
         return "dood"
     if hint in ("byse", "bysejikuar"):
         return "byse"
+    if hint == "vidara":
+        return "vidara"
+    if hint in ("lulu", "lulustream", "lplaygo"):
+        return "lulustream"
+    if hint == "direct":
+        return "direct"
 
-    lower = (url_or_id or "").strip().lower()
+    raw = (url_or_id or "").strip()
+    lower = raw.lower()
+    if VIDARA_RE.search(raw) or "vidara.so" in lower:
+        return "vidara"
+    if LULU_RE.search(raw) or any(h in lower for h in ("lulustream.com", "lplaygo.com", "luluvdo.com", "lulu.st")):
+        return "lulustream"
     if any(alias in lower for alias in BYSE_ALIASES):
         return "byse"
     if any(h in lower for h in DOOD_HOST_HINTS):
         return "dood"
+    if DIRECT_MEDIA_RE.match(raw):
+        return "direct"
     return "auto"
 
 
 def extract_video_id(s: str) -> str:
     s = s.strip()
-    m = re.search(r"/(?:e|v|d|embed|videos)/([A-Za-z0-9]+)", s)
+    m = re.search(r"/(?:e|v|d|embed|videos)/([A-Za-z0-9_-]+)", s)
     if m:
         return m.group(1)
-    if re.match(r"^[A-Za-z0-9]+$", s):
+    if re.match(r"^[A-Za-z0-9_-]+$", s):
         return s
     return s.rstrip("/").split("/")[-1].split("?")[0]
 
@@ -506,8 +528,201 @@ def extract_dood(url_or_id: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Vidara, LuluStream / LPlayGo & Direct Media Extractors (Direct-First -> Proxy Fallback)
+# ---------------------------------------------------------------------------
+
+def _unpack_packer(html_text: str) -> str:
+    """Dean Edwards p,a,c,k,e,d unpacker for LuluStream / LPlayGo JWPlayer config."""
+    m = re.search(
+        r"return\s+p\}\('([\s\S]*?)',\s*(\d+),\s*(\d+),\s*'([\s\S]*?)'\.split\('\|'\)",
+        html_text,
+    )
+    if not m:
+        return ""
+    p = m.group(1)
+    a = int(m.group(2))
+    c = int(m.group(3))
+    k = m.group(4).split("|")
+    chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def encode_base(num: int) -> str:
+        if num == 0:
+            return "0"
+        res = ""
+        while num > 0:
+            res = chars[num % a] + res
+            num //= a
+        return res
+
+    while c > 0:
+        c -= 1
+        if c < len(k) and k[c]:
+            token = encode_base(c)
+            p = re.sub(rf"\b{re.escape(token)}\b", lambda _, rep=k[c]: rep, p)
+    return p
+
+
+def extract_vidara(url_or_code: str) -> dict:
+    """Extract Vidara stream (POST /api/stream). Tries direct first, then proxy fallback."""
+    vm = VIDARA_RE.search(url_or_code)
+    code = vm.group(1) if vm else extract_video_id(url_or_code)
+    api_url = f"{VIDARA_ORIGIN}/api/stream"
+    player_url = f"{VIDARA_ORIGIN}/e/{code}"
+    last_err = None
+
+    # Direct first (no proxy), then fallback to proxy pool
+    candidates: List[Optional[int]] = [None] + _candidate_proxy_indices(primary_limit=3)
+
+    for px_idx in candidates:
+        for engine in ("requests", "cloudscraper"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                resp = session.post(
+                    api_url,
+                    headers={
+                        "User-Agent": UA,
+                        "Content-Type": "application/json",
+                        "Origin": VIDARA_ORIGIN,
+                        "Referer": player_url,
+                    },
+                    json={"filecode": code, "device": "desktop", "codecs": []},
+                    timeout=(8, 15),
+                )
+                resp.raise_for_status()
+                info = resp.json()
+                streaming_url = info.get("streaming_url")
+                if not streaming_url:
+                    raise RuntimeError("vidara /api/stream returned no streaming_url")
+
+                return {
+                    "status": "success",
+                    "provider": "vidara",
+                    "type": "hls",
+                    "container": "application/vnd.apple.mpegurl",
+                    "video_id": code,
+                    "title": info.get("title") or code,
+                    "poster_url": info.get("thumbnail"),
+                    "subtitles": info.get("subtitles") or [],
+                    "player_page": f"{VIDARA_ORIGIN}/v/{code}",
+                    "raw_stream_url": streaming_url,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {
+                        "User-Agent": UA,
+                        "Referer": f"{VIDARA_ORIGIN}/",
+                    },
+                }
+            except Exception as err:
+                last_err = err
+                tag = PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct"
+                logger.warning(f"Vidara ({engine} via {tag}) failed for {code}: {err}")
+
+    raise RuntimeError(f"Vidara extraction failed for {code}: {last_err}")
+
+
+def extract_lulu(url_or_code: str) -> dict:
+    """Extract LuluStream / LPlayGo HLS stream. Tries direct first, then proxy fallback."""
+    lm = LULU_RE.search(url_or_code)
+    code = lm.group(1) if lm else extract_video_id(url_or_code)
+    fetch_url = (
+        url_or_code.strip()
+        if LULU_RE.search(url_or_code) and url_or_code.strip().startswith("http")
+        else f"{LULU_ORIGIN}/e/{code}"
+    )
+    last_err = None
+
+    # Direct first (no proxy), then fallback to proxy pool
+    candidates: List[Optional[int]] = [None] + _candidate_proxy_indices(primary_limit=3)
+
+    for px_idx in candidates:
+        for engine in ("requests", "cloudscraper"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                resp = session.get(
+                    fetch_url,
+                    headers={"User-Agent": UA, "Referer": f"{LULU_ORIGIN}/"},
+                    timeout=(8, 15),
+                    allow_redirects=True,
+                )
+                resp.raise_for_status()
+                final_url = str(resp.url or fetch_url)
+                html_text = resp.text
+
+                unpacked = _unpack_packer(html_text)
+                search_area = unpacked or html_text
+                m3u8_m = re.search(r"https?://[^\"'\s<>\\]+\.m3u8[^\"'\s<>\\]*", search_area, re.IGNORECASE)
+                if not m3u8_m:
+                    raise RuntimeError("No master.m3u8 found in lulustream/lplaygo embed")
+
+                img_m = re.search(r"image\s*:\s*['\"](https?://[^'\"]+)['\"]", search_area, re.IGNORECASE)
+                title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", html_text, re.IGNORECASE)
+                title = None
+                if title_m:
+                    title = re.sub(r"\s*[-|].*$", "", title_m.group(1)).strip()
+                    title = re.sub(r"^Watch\s+", "", title, flags=re.IGNORECASE).strip() or None
+
+                parsed_final = urlparse(final_url)
+                origin_ref = f"{parsed_final.scheme}://{parsed_final.netloc}/"
+
+                return {
+                    "status": "success",
+                    "provider": "lulustream",
+                    "type": "hls",
+                    "container": "application/vnd.apple.mpegurl",
+                    "video_id": code,
+                    "title": title or code,
+                    "poster_url": img_m.group(1) if img_m else None,
+                    "subtitles": [],
+                    "player_page": final_url,
+                    "raw_stream_url": m3u8_m.group(0),
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {
+                        "User-Agent": UA,
+                        "Referer": origin_ref,
+                    },
+                }
+            except Exception as err:
+                last_err = err
+                tag = PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct"
+                logger.warning(f"LuluStream ({engine} via {tag}) failed for {code}: {err}")
+
+    raise RuntimeError(f"LuluStream extraction failed for {code}: {last_err}")
+
+
+def extract_direct_media(url: str) -> dict:
+    clean_url = url.strip()
+    is_hls = ".m3u8" in clean_url.lower()
+    return {
+        "status": "success",
+        "provider": "direct",
+        "type": "hls" if is_hls else "mp4",
+        "container": "application/vnd.apple.mpegurl" if is_hls else "video/mp4",
+        "video_id": "",
+        "title": "Direct Stream",
+        "poster_url": None,
+        "subtitles": [],
+        "player_page": clean_url,
+        "raw_stream_url": clean_url,
+        "proxy_index": None,
+        "proxy_used": "direct",
+        "required_headers": {"User-Agent": UA},
+    }
+
+
 def extract_unified(url_or_id: str, explicit_provider: str = "") -> dict:
     provider = detect_provider(url_or_id, explicit_provider)
+    if provider == "vidara":
+        return extract_vidara(url_or_id)
+    if provider == "lulustream":
+        return extract_lulu(url_or_id)
+    if provider == "direct":
+        return extract_direct_media(url_or_id)
     if provider == "byse":
         return extract_byse(url_or_id)
     if provider == "dood":
@@ -582,13 +797,14 @@ def find_in_db(query_id: str) -> Optional[dict]:
 
 
 def supported_hosts_from_entry(entry: dict) -> List[Tuple[str, str]]:
+    priority = {"vidara": 0, "lulustream": 1, "byse": 2, "dood": 3}
     hosts: List[Tuple[str, str]] = []
     for v in entry.values():
         if isinstance(v, str) and v.startswith("http"):
             prov = detect_provider(v)
-            if prov in ("byse", "dood"):
+            if prov in priority:
                 hosts.append((prov, v))
-    hosts.sort(key=lambda item: 0 if item[0] == "byse" else 1)
+    hosts.sort(key=lambda item: priority.get(item[0], 99))
     return hosts
 
 
@@ -714,7 +930,7 @@ def render_player_html(result: dict, proxied_stream_url: str) -> str:
 
 
 def attach_proxy_urls(result: dict) -> dict:
-    referer = result.get("player_page") or result.get("required_headers", {}).get("Referer", "")
+    referer = result.get("required_headers", {}).get("Referer") or result.get("player_page") or ""
     px_idx = result.get("proxy_index")
     proxied = build_proxy_url(result["raw_stream_url"], referer, px_idx)
     base = _external_base_url()
@@ -745,15 +961,16 @@ def index():
 
     base = _external_base_url()
     return jsonify({
-        "service": "merged-dood-byse-server",
+        "service": "merged-dood-byse-vidara-lulu-server",
         "status": "online",
         "proxies_configured": len(PARSED_PROXIES),
-        "providers": ["dood", "byse"],
+        "providers": ["dood", "byse", "vidara", "lulustream", "direct"],
         "examples": [
             f"{base}/play?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
             f"{base}/play?url=https://dood.watch/e/yf1wzl7rq2yv",
+            f"{base}/play?url=https://vidara.so/v/<code>",
+            f"{base}/play?url=https://lulustream.com/e/<code>",
             f"{base}/extract?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
-            f"{base}/extract?url=https://dood.watch/e/yf1wzl7rq2yv",
         ],
     })
 
@@ -765,6 +982,7 @@ def health():
 
 
 @app.route("/extract")
+@app.route("/api/extract")
 def route_extract():
     target = request.args.get("url") or request.args.get("id")
     if not target:
@@ -814,6 +1032,26 @@ def route_byse(target: str):
         return jsonify({"status": "error", "error": str(e)}), 502
 
 
+@app.route("/v/<path:code>")
+@app.route("/vidara/<path:code>")
+def route_vidara(code: str):
+    try:
+        res = attach_proxy_urls(extract_vidara(code))
+        return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
+@app.route("/e/<path:code>")
+@app.route("/lulu/<path:code>")
+def route_lulu(code: str):
+    try:
+        res = attach_proxy_urls(extract_lulu(code))
+        return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
 @app.route("/api/<path:query_id>")
 def route_api(query_id: str):
     q = query_id.strip()
@@ -823,7 +1061,7 @@ def route_api(query_id: str):
         q = "http://" + q[6:]
 
     prov = detect_provider(q)
-    if prov in ("byse", "dood") or q.startswith("http"):
+    if prov in ("vidara", "lulustream", "direct", "byse", "dood") or q.startswith("http"):
         try:
             res = attach_proxy_urls(extract_unified(q, "" if prov == "auto" else prov))
             return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
@@ -881,6 +1119,8 @@ def route_proxy():
     req_headers = {"User-Agent": UA, "Accept": "*/*"}
     if referer:
         req_headers["Referer"] = referer
+        if any(h in referer.lower() for h in ("vidara.so", "lulustream.com", "lplaygo.com", "luluvdo.com", "lulu.st")):
+            req_headers["Origin"] = referer.rstrip("/")
     range_header = request.headers.get("Range")
     if range_header:
         req_headers["Range"] = range_header
