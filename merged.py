@@ -115,6 +115,43 @@ DB_URL = os.getenv(
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 DB_REFRESH_SECS = int(os.getenv("DB_REFRESH_SECS", "3600"))
 
+# Dedicated Proxy Pool (host:port:user:pass)
+PROXY_RAW_LIST: List[str] = [
+    "45.38.107.97:6014:viqhajod:aisg6z1gsn25",
+    "198.23.243.226:6361:viqhajod:aisg6z1gsn25",
+    "38.154.185.97:6370:viqhajod:aisg6z1gsn25",
+    "198.46.161.42:5092:viqhajod:aisg6z1gsn25",
+    "64.137.10.153:5803:viqhajod:aisg6z1gsn25",
+    "104.164.49.38:7693:viqhajod:aisg6z1gsn25",
+    "23.26.71.145:5628:viqhajod:aisg6z1gsn25",
+    "104.239.107.47:5699:viqhajod:aisg6z1gsn25",
+    "23.27.208.120:5830:viqhajod:aisg6z1gsn25",
+    "23.229.19.94:8689:viqhajod:aisg6z1gsn25",
+]
+
+
+def _parse_proxy(raw: str) -> Optional[Tuple[str, str]]:
+    parts = raw.strip().split(":")
+    if len(parts) < 2:
+        return None
+    host, port = parts[0], parts[1]
+    if len(parts) >= 4:
+        user = parts[2]
+        pw = ":".join(parts[3:])
+        return f"http://{user}:{pw}@{host}:{port}", f"{host}:{port}"
+    return f"http://{host}:{port}", f"{host}:{port}"
+
+
+PARSED_PROXIES: List[Tuple[str, str]] = [
+    p for p in (_parse_proxy(r) for r in PROXY_RAW_LIST) if p is not None
+]
+
+
+def _shuffled_proxy_indices() -> List[int]:
+    idxs = list(range(len(PARSED_PROXIES)))
+    random.shuffle(idxs)
+    return idxs
+
 _db: list = []
 _db_lock = threading.Lock()
 _db_fetched_at: float = 0.0
@@ -138,7 +175,7 @@ def add_cors(resp: Response) -> Response:
 # Session & Detection Helpers
 # ---------------------------------------------------------------------------
 
-def _build_session(engine: str = "cloudscraper"):
+def _build_session(engine: str = "cloudscraper", proxy_index: Optional[int] = None):
     if engine == "cloudscraper" and cloudscraper is not None:
         s = cloudscraper.create_scraper(
             browser={"browser": "chrome", "platform": "windows", "mobile": False}
@@ -147,6 +184,9 @@ def _build_session(engine: str = "cloudscraper"):
         s = requests.Session()
     s.trust_env = False
     s.headers.update(BROWSER_HEADERS)
+    if proxy_index is not None and 0 <= proxy_index < len(PARSED_PROXIES):
+        purl = PARSED_PROXIES[proxy_index][0]
+        s.proxies = {"http": purl, "https": purl}
     return s
 
 
@@ -175,11 +215,21 @@ def extract_video_id(s: str) -> str:
     return s.rstrip("/").split("/")[-1].split("?")[0]
 
 
-def build_proxy_url(target_url: str, referer: str = "") -> str:
+def _external_base_url() -> str:
+    proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip()
     base = request.host_url.rstrip("/")
+    if proto == "https" and base.startswith("http://"):
+        base = "https://" + base[7:]
+    return base
+
+
+def build_proxy_url(target_url: str, referer: str = "", proxy_index: Optional[int] = None) -> str:
+    base = _external_base_url()
     qs = f"url={quote(target_url, safe='')}"
     if referer:
         qs += f"&ref={quote(referer, safe='')}"
+    if proxy_index is not None and 0 <= proxy_index < len(PARSED_PROXIES):
+        qs += f"&px={proxy_index}"
     return f"{base}/proxy?{qs}"
 
 
@@ -252,11 +302,14 @@ def extract_byse(url_or_id: str, retries: int = 2) -> dict:
     player_url = f"https://{BYSE_CANONICAL}/e/{vid}"
     last_err = None
 
-    for attempt in range(1, retries + 1):
+    # Try up to 3 proxies first, then direct fallback
+    candidates: List[Optional[int]] = _shuffled_proxy_indices()[:3] + [None]
+
+    for px_idx in candidates:
         for engine in ("cloudscraper", "requests"):
             if engine == "cloudscraper" and cloudscraper is None:
                 continue
-            session = _build_session(engine)
+            session = _build_session(engine, proxy_index=px_idx)
             try:
                 resp = session.get(
                     api_url,
@@ -287,6 +340,8 @@ def extract_byse(url_or_id: str, retries: int = 2) -> dict:
                     "poster_url": data.get("poster_url") or sources_data.get("poster_url"),
                     "player_page": player_url,
                     "raw_stream_url": master_m3u8,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
                     "sources": sources,
                     "tracks": sources_data.get("tracks", []),
                     "required_headers": {
@@ -296,7 +351,8 @@ def extract_byse(url_or_id: str, retries: int = 2) -> dict:
                 }
             except Exception as err:
                 last_err = err
-                logger.warning(f"Byse attempt {attempt} ({engine}) failed for {vid}: {err}")
+                tag = PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct"
+                logger.warning(f"Byse ({engine} via {tag}) failed for {vid}: {err}")
     raise RuntimeError(f"Byse extraction failed for {vid}: {last_err}")
 
 
@@ -339,22 +395,44 @@ def extract_dood(url_or_id: str) -> dict:
     session = None
     player_url = None
     html_text = None
+    used_px: Optional[int] = None
 
-    for engine in ("cloudscraper", "requests"):
-        if engine == "cloudscraper" and cloudscraper is None:
-            continue
-        s = _build_session(engine)
-        for m in mirrors:
-            hit = _try_dood_mirror(s, m, vid)
-            if hit:
-                session = s
-                player_url, html_text = hit
+    # 1. Try residential/dedicated proxy pool first (required on Render/cloud IPs)
+    for px_idx in _shuffled_proxy_indices()[:4]:
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            s = _build_session(engine, proxy_index=px_idx)
+            for m in mirrors[:5]:
+                hit = _try_dood_mirror(s, m, vid)
+                if hit:
+                    session = s
+                    player_url, html_text = hit
+                    used_px = px_idx
+                    break
+            if session:
                 break
         if session:
             break
 
+    # 2. Direct fallback (no proxy)
+    if not session:
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            s = _build_session(engine, proxy_index=None)
+            for m in mirrors:
+                hit = _try_dood_mirror(s, m, vid)
+                if hit:
+                    session = s
+                    player_url, html_text = hit
+                    used_px = None
+                    break
+            if session:
+                break
+
     if not session or not player_url or not html_text:
-        raise RuntimeError(f"All Dood mirrors failed for video_id={vid!r}")
+        raise RuntimeError(f"All Dood mirrors and proxies failed for video_id={vid!r}")
 
     parsed = urlparse(player_url)
     base = f"{parsed.scheme}://{parsed.netloc}"
@@ -395,6 +473,8 @@ def extract_dood(url_or_id: str) -> dict:
         "pass_md5": base + pass_md5_path,
         "token": token,
         "raw_stream_url": direct_url,
+        "proxy_index": used_px,
+        "proxy_used": PARSED_PROXIES[used_px][1] if used_px is not None else "direct",
         "required_headers": {
             "User-Agent": UA,
             "Referer": player_url,
@@ -492,7 +572,9 @@ def supported_hosts_from_entry(entry: dict) -> List[Tuple[str, str]]:
 # M3U8 Rewriter & Ad-Free HTML Player
 # ---------------------------------------------------------------------------
 
-def rewrite_m3u8(content: str, base_url: str, referer: str = "") -> str:
+def rewrite_m3u8(
+    content: str, base_url: str, referer: str = "", proxy_index: Optional[int] = None
+) -> str:
     lines: List[str] = []
     for raw_line in content.splitlines():
         line = raw_line.strip()
@@ -501,11 +583,11 @@ def rewrite_m3u8(content: str, base_url: str, referer: str = "") -> str:
         if line.startswith("#"):
             def repl(m):
                 full_uri = urljoin(base_url, m.group(1))
-                return f'URI="{build_proxy_url(full_uri, referer)}"'
+                return f'URI="{build_proxy_url(full_uri, referer, proxy_index)}"'
             lines.append(re.sub(r'URI="([^"]+)"', repl, line))
         else:
             full_url = urljoin(base_url, line)
-            lines.append(build_proxy_url(full_url, referer))
+            lines.append(build_proxy_url(full_url, referer, proxy_index))
     return "\n".join(lines)
 
 
@@ -609,8 +691,9 @@ def render_player_html(result: dict, proxied_stream_url: str) -> str:
 
 def attach_proxy_urls(result: dict) -> dict:
     referer = result.get("player_page") or result.get("required_headers", {}).get("Referer", "")
-    proxied = build_proxy_url(result["raw_stream_url"], referer)
-    base = request.host_url.rstrip("/")
+    px_idx = result.get("proxy_index")
+    proxied = build_proxy_url(result["raw_stream_url"], referer, px_idx)
+    base = _external_base_url()
     play_url = (
         f"{base}/play?url={quote(result.get('player_page') or result['video_id'], safe='')}"
         f"&provider={result['provider']}"
@@ -636,11 +719,11 @@ def index():
         except Exception as e:
             return jsonify({"status": "error", "error": str(e)}), 502
 
-    base = request.host_url.rstrip("/")
+    base = _external_base_url()
     return jsonify({
         "service": "merged-dood-byse-server",
         "status": "online",
-        "proxy_mode": "direct (single-IP same-IP streaming, zero ads)",
+        "proxies_configured": len(PARSED_PROXIES),
         "providers": ["dood", "byse"],
         "examples": [
             f"{base}/play?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
@@ -764,6 +847,13 @@ def route_proxy():
         return Response("Invalid URL scheme.", status=400)
 
     referer = unquote(request.args.get("ref", ""))
+    px_param = request.args.get("px")
+    px_idx: Optional[int] = None
+    if px_param is not None and px_param.isdigit():
+        val = int(px_param)
+        if 0 <= val < len(PARSED_PROXIES):
+            px_idx = val
+
     req_headers = {"User-Agent": UA, "Accept": "*/*"}
     if referer:
         req_headers["Referer"] = referer
@@ -772,7 +862,7 @@ def route_proxy():
         req_headers["Range"] = range_header
 
     try:
-        sess = _build_session("requests")
+        sess = _build_session("requests", proxy_index=px_idx)
         upstream = sess.get(
             target_url,
             headers=req_headers,
@@ -792,7 +882,7 @@ def route_proxy():
             text = upstream.text
             upstream.close()
             if text.lstrip().startswith("#EXTM3U"):
-                rewritten = rewrite_m3u8(text, final_url, referer)
+                rewritten = rewrite_m3u8(text, final_url, referer, px_idx)
                 return Response(
                     rewritten,
                     status=200,
