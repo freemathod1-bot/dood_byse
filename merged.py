@@ -1,0 +1,837 @@
+"""
+Merged DoodStream + Bysejikuar Extractor & Same-IP Ad-Free Streaming Server.
+
+Ready for free single-IP hosting on:
+  - Hugging Face Spaces (Docker SDK, port 7860, no credit card)
+  - Koyeb / Render / Railway / Oracle Cloud VPS (uses $PORT)
+
+Zero proxies, zero third-party ad iframes:
+  1. Extracts DoodStream (MP4) via cloudscraper and Bysejikuar (AES-GCM HLS) directly.
+  2. Proxies master playlists, sub-playlists, TS segments, and MP4 Range requests
+     from the exact same server IP so IP-locked tokens play cleanly and ad-free.
+"""
+
+from __future__ import annotations
+
+import base64
+import html as html_lib
+import json
+import logging
+import os
+import random
+import re
+import string
+import sys
+import threading
+import time
+from typing import Any, Iterable, List, Optional, Tuple
+from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
+
+import requests
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from flask import Flask, Response, jsonify, request, stream_with_context
+
+try:
+    import cloudscraper  # type: ignore
+except Exception:
+    cloudscraper = None
+
+# ---------------------------------------------------------------------------
+# Logging & App
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger("merged_server")
+
+app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+)
+
+BROWSER_HEADERS = {
+    "User-Agent": UA,
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,image/apng,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
+    "Upgrade-Insecure-Requests": "1",
+    "DNT": "1",
+}
+
+DOOD_MIRRORS: List[str] = [
+    "dood.watch",
+    "playmogo.com",
+    "dood.so",
+    "dood.li",
+    "doods.pro",
+    "vidply.com",
+    "ds2play.com",
+    "ds2video.com",
+    "d000d.com",
+    "d0000d.com",
+    "dood.ws",
+    "dood.pm",
+    "dood.re",
+    "dood.to",
+]
+
+DOOD_HOST_HINTS = (
+    "dood",
+    "playmogo",
+    "playmongo",
+    "ds2play",
+    "ds2video",
+    "d000d",
+    "d0000d",
+    "d-s.io",
+    "vidply",
+)
+
+BYSE_ALIASES = {
+    "bysejikuar.com",
+    "bikebyse.com",
+    "byse.com",
+    "bysejikuar",
+}
+BYSE_CANONICAL = "bysejikuar.com"
+
+LOCAL_DB_FILE = os.getenv("DATABASE_FILE", "custom_merged_data.json")
+DB_URL = os.getenv(
+    "DB_URL",
+    "https://raw.githubusercontent.com/ytbro8326-sudo/primesrc_single_flaresolver/refs/heads/main/custom_merged_data.json",
+)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+DB_REFRESH_SECS = int(os.getenv("DB_REFRESH_SECS", "3600"))
+
+_db: list = []
+_db_lock = threading.Lock()
+_db_fetched_at: float = 0.0
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
+}
+
+
+@app.after_request
+def add_cors(resp: Response) -> Response:
+    for k, v in CORS_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Session & Detection Helpers
+# ---------------------------------------------------------------------------
+
+def _build_session(engine: str = "cloudscraper"):
+    if engine == "cloudscraper" and cloudscraper is not None:
+        s = cloudscraper.create_scraper(
+            browser={"browser": "chrome", "platform": "windows", "mobile": False}
+        )
+    else:
+        s = requests.Session()
+    s.trust_env = False
+    s.headers.update(BROWSER_HEADERS)
+    return s
+
+
+def detect_provider(url_or_id: str, explicit: str = "") -> str:
+    hint = (explicit or "").strip().lower()
+    if hint in ("dood", "doodstream", "playmogo"):
+        return "dood"
+    if hint in ("byse", "bysejikuar"):
+        return "byse"
+
+    lower = (url_or_id or "").strip().lower()
+    if any(alias in lower for alias in BYSE_ALIASES):
+        return "byse"
+    if any(h in lower for h in DOOD_HOST_HINTS):
+        return "dood"
+    return "auto"
+
+
+def extract_video_id(s: str) -> str:
+    s = s.strip()
+    m = re.search(r"/(?:e|v|d|embed|videos)/([A-Za-z0-9]+)", s)
+    if m:
+        return m.group(1)
+    if re.match(r"^[A-Za-z0-9]+$", s):
+        return s
+    return s.rstrip("/").split("/")[-1].split("?")[0]
+
+
+def build_proxy_url(target_url: str, referer: str = "") -> str:
+    base = request.host_url.rstrip("/")
+    qs = f"url={quote(target_url, safe='')}"
+    if referer:
+        qs += f"&ref={quote(referer, safe='')}"
+    return f"{base}/proxy?{qs}"
+
+
+def wants_html() -> bool:
+    fmt = (request.args.get("format") or "").lower()
+    if fmt == "json":
+        return False
+    if fmt == "html":
+        return True
+    return "text/html" in (request.headers.get("Accept") or "")
+
+
+# ---------------------------------------------------------------------------
+# Bysejikuar Extractor (AES-GCM)
+# ---------------------------------------------------------------------------
+
+def _b64url_decode(s: str) -> bytes:
+    s = s.replace("-", "+").replace("_", "/")
+    pad = len(s) % 4
+    if pad != 0:
+        s += "=" * (4 - pad)
+    return base64.b64decode(s)
+
+
+def _get_key_indices(version: str, length: int) -> list[int]:
+    try:
+        n = int(str(version).strip())
+        if 1 <= n <= 20:
+            a = n
+            b = 31 - n
+            if 1 <= a <= length and 1 <= b <= length:
+                return [a, b]
+    except Exception:
+        pass
+    return []
+
+
+def _decrypt_byse_playback(playback: dict) -> dict:
+    version = playback.get("version", "")
+    key_parts = playback.get("key_parts", [])
+    iv_b64 = playback.get("iv", "")
+    payload_b64 = playback.get("payload", "")
+
+    indices = _get_key_indices(version, len(key_parts))
+    selected = [key_parts[i - 1] for i in indices] if indices else key_parts
+
+    key_bytes = b"".join(_b64url_decode(p) for p in selected)
+    iv_bytes = _b64url_decode(iv_b64)
+    payload_bytes = _b64url_decode(payload_b64)
+
+    decrypted = AESGCM(key_bytes).decrypt(iv_bytes, payload_bytes, None)
+    return json.loads(decrypted.decode("utf-8"))
+
+
+def normalize_byse_url(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        host = parsed.netloc.lower().lstrip("www.")
+        if host in BYSE_ALIASES and host != BYSE_CANONICAL:
+            return urlunparse(parsed._replace(netloc=BYSE_CANONICAL))
+    except Exception:
+        pass
+    return url
+
+
+def extract_byse(url_or_id: str, retries: int = 2) -> dict:
+    url_or_id = normalize_byse_url(url_or_id)
+    vid = extract_video_id(url_or_id)
+    api_url = f"https://{BYSE_CANONICAL}/api/videos/{vid}"
+    player_url = f"https://{BYSE_CANONICAL}/e/{vid}"
+    last_err = None
+
+    for attempt in range(1, retries + 1):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine)
+            try:
+                resp = session.get(
+                    api_url,
+                    headers={
+                        "User-Agent": UA,
+                        "Referer": player_url,
+                        "Origin": f"https://{BYSE_CANONICAL}",
+                        "Accept": "application/json, text/plain, */*",
+                    },
+                    timeout=(8, 15),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                sources_data = _decrypt_byse_playback(data.get("playback", {}))
+                sources = sources_data.get("sources", [])
+                master_m3u8 = sources[0]["url"] if sources else None
+                if not master_m3u8:
+                    raise RuntimeError("No stream sources found in decrypted Byse payload")
+
+                return {
+                    "status": "success",
+                    "provider": "byse",
+                    "type": "hls",
+                    "container": "application/vnd.apple.mpegurl",
+                    "video_id": vid,
+                    "title": data.get("title") or vid,
+                    "duration_seconds": data.get("duration_seconds"),
+                    "poster_url": data.get("poster_url") or sources_data.get("poster_url"),
+                    "player_page": player_url,
+                    "raw_stream_url": master_m3u8,
+                    "sources": sources,
+                    "tracks": sources_data.get("tracks", []),
+                    "required_headers": {
+                        "User-Agent": UA,
+                        "Referer": player_url,
+                    },
+                }
+            except Exception as err:
+                last_err = err
+                logger.warning(f"Byse attempt {attempt} ({engine}) failed for {vid}: {err}")
+    raise RuntimeError(f"Byse extraction failed for {vid}: {last_err}")
+
+
+# ---------------------------------------------------------------------------
+# DoodStream / Playmogo Extractor
+# ---------------------------------------------------------------------------
+
+def _make_dood_play(token: str) -> str:
+    rnd = "".join(random.choices(string.ascii_letters + string.digits, k=10))
+    return f"{rnd}?token={token}&expiry={int(time.time() * 1000)}"
+
+
+def _ordered_dood_mirrors(url_or_id: str) -> List[str]:
+    ordered: List[str] = []
+    parsed = urlparse(url_or_id.strip())
+    if parsed.netloc:
+        ordered.append(parsed.netloc.lower())
+    for m in DOOD_MIRRORS:
+        if m.lower() not in ordered:
+            ordered.append(m)
+    return ordered
+
+
+def _try_dood_mirror(session, mirror: str, vid: str) -> Optional[Tuple[str, str]]:
+    url = f"https://{mirror}/e/{vid}"
+    try:
+        r = session.get(url, timeout=(6, 12), allow_redirects=True)
+        html_text = r.text
+        if r.status_code == 200 and "/pass_md5/" in html_text:
+            return str(r.url), html_text
+    except Exception:
+        return None
+    return None
+
+
+def extract_dood(url_or_id: str) -> dict:
+    vid = extract_video_id(url_or_id)
+    mirrors = _ordered_dood_mirrors(url_or_id)
+
+    session = None
+    player_url = None
+    html_text = None
+
+    for engine in ("cloudscraper", "requests"):
+        if engine == "cloudscraper" and cloudscraper is None:
+            continue
+        s = _build_session(engine)
+        for m in mirrors:
+            hit = _try_dood_mirror(s, m, vid)
+            if hit:
+                session = s
+                player_url, html_text = hit
+                break
+        if session:
+            break
+
+    if not session or not player_url or not html_text:
+        raise RuntimeError(f"All Dood mirrors failed for video_id={vid!r}")
+
+    parsed = urlparse(player_url)
+    base = f"{parsed.scheme}://{parsed.netloc}"
+
+    m = re.search(r"\$\.get\(['\"](/pass_md5/[^'\"]+)['\"]", html_text)
+    if not m:
+        raise RuntimeError("pass_md5 endpoint not present in Dood player HTML")
+    pass_md5_path = m.group(1)
+    token = pass_md5_path.rstrip("/").rsplit("/", 1)[-1]
+
+    r2 = session.get(
+        base + pass_md5_path,
+        headers={
+            "Referer": player_url,
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "*/*",
+        },
+        timeout=(6, 12),
+    )
+    r2.raise_for_status()
+    body = r2.text.strip()
+    if body == "RELOAD" or not body.startswith("http"):
+        raise RuntimeError(f"pass_md5 returned non-URL body: {body!r}")
+
+    title_m = re.search(r"<title[^>]*>([^<]+)</title>", html_text, re.IGNORECASE)
+    title = title_m.group(1).strip() if title_m else vid
+    direct_url = body + _make_dood_play(token)
+
+    return {
+        "status": "success",
+        "provider": "dood",
+        "type": "mp4",
+        "container": "video/mp4",
+        "video_id": vid,
+        "title": title,
+        "mirror": base,
+        "player_page": player_url,
+        "pass_md5": base + pass_md5_path,
+        "token": token,
+        "raw_stream_url": direct_url,
+        "required_headers": {
+            "User-Agent": UA,
+            "Referer": player_url,
+        },
+    }
+
+
+def extract_unified(url_or_id: str, explicit_provider: str = "") -> dict:
+    provider = detect_provider(url_or_id, explicit_provider)
+    if provider == "byse":
+        return extract_byse(url_or_id)
+    if provider == "dood":
+        return extract_dood(url_or_id)
+
+    byse_err = None
+    try:
+        return extract_byse(url_or_id, retries=1)
+    except Exception as e:
+        byse_err = e
+
+    try:
+        return extract_dood(url_or_id)
+    except Exception as dood_err:
+        raise RuntimeError(f"Auto-extraction failed | Byse: {byse_err} | Dood: {dood_err}")
+
+
+# ---------------------------------------------------------------------------
+# Database Lookup (Local JSON or Remote DB_URL)
+# ---------------------------------------------------------------------------
+
+def _load_db() -> list:
+    if os.path.exists(LOCAL_DB_FILE):
+        try:
+            with open(LOCAL_DB_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    logger.info(f"Loaded local DB ({len(data)} entries) from {LOCAL_DB_FILE}")
+                    return data
+        except Exception as e:
+            logger.warning(f"Local DB load failed: {e}")
+
+    try:
+        headers = {"User-Agent": UA}
+        if GITHUB_TOKEN:
+            headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+        r = _build_session("requests").get(DB_URL, headers=headers, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, list):
+            logger.info(f"Loaded remote DB ({len(data)} entries)")
+            return data
+    except Exception as e:
+        logger.warning(f"Remote DB fetch failed: {e}")
+    return []
+
+
+def get_db() -> list:
+    global _db, _db_fetched_at
+    now = time.time()
+    with _db_lock:
+        if not _db or (now - _db_fetched_at) > DB_REFRESH_SECS:
+            _db = _load_db()
+            _db_fetched_at = now
+        return _db
+
+
+def find_in_db(query_id: str) -> Optional[dict]:
+    q = query_id.strip().lower()
+    for entry in get_db():
+        if not isinstance(entry, dict):
+            continue
+        combo = str(entry.get("tmdb/imdb") or "").strip().lower()
+        if not combo:
+            continue
+        if combo == q:
+            return entry
+        parts = [p.strip() for p in combo.split("/")]
+        if q in parts:
+            return entry
+    return None
+
+
+def supported_hosts_from_entry(entry: dict) -> List[Tuple[str, str]]:
+    hosts: List[Tuple[str, str]] = []
+    for v in entry.values():
+        if isinstance(v, str) and v.startswith("http"):
+            prov = detect_provider(v)
+            if prov in ("byse", "dood"):
+                hosts.append((prov, v))
+    hosts.sort(key=lambda item: 0 if item[0] == "byse" else 1)
+    return hosts
+
+
+# ---------------------------------------------------------------------------
+# M3U8 Rewriter & Ad-Free HTML Player
+# ---------------------------------------------------------------------------
+
+def rewrite_m3u8(content: str, base_url: str, referer: str = "") -> str:
+    lines: List[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            def repl(m):
+                full_uri = urljoin(base_url, m.group(1))
+                return f'URI="{build_proxy_url(full_uri, referer)}"'
+            lines.append(re.sub(r'URI="([^"]+)"', repl, line))
+        else:
+            full_url = urljoin(base_url, line)
+            lines.append(build_proxy_url(full_url, referer))
+    return "\n".join(lines)
+
+
+def render_player_html(result: dict, proxied_stream_url: str) -> str:
+    title = html_lib.escape(str(result.get("title") or result.get("video_id") or "Stream"))
+    provider = html_lib.escape(str(result.get("provider") or "stream").upper())
+    is_hls = result.get("type") == "hls"
+    poster = html_lib.escape(str(result.get("poster_url") or ""))
+    hls_script = '<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>' if is_hls else ""
+    poster_attr = f'poster="{poster}"' if poster else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>{title}</title>
+{hls_script}
+<style>
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  html, body {{ width: 100%; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }}
+  .wrap {{ position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; background: #000; }}
+  video {{ width: 100%; height: 100%; object-fit: contain; background: #000; }}
+  .badge {{
+    position: absolute; top: 14px; left: 14px; z-index: 20;
+    background: rgba(15, 23, 42, 0.8); color: #86efac;
+    border: 1px solid rgba(134, 239, 172, 0.3); border-radius: 999px;
+    padding: 5px 12px; font-size: 12px; font-weight: 600;
+    pointer-events: none; transition: opacity 0.4s;
+  }}
+  #unmuteBtn {{
+    display: none; position: absolute; top: 16px; right: 16px; z-index: 30;
+    background: rgba(17, 24, 39, 0.9); color: #fff;
+    border: 1px solid rgba(255,255,255,0.22); border-radius: 999px;
+    padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }}
+  #err {{
+    display: none; position: fixed; inset: 0; z-index: 50;
+    background: rgba(0,0,0,0.92); color: #f87171;
+    align-items: center; justify-content: center; flex-direction: column;
+    gap: 10px; padding: 24px; text-align: center; font-family: monospace;
+  }}
+  #err small {{ color: #a1a1aa; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="badge" id="badge">{provider} • Ad-Free Same-IP Stream</div>
+  <video id="v" autoplay controls playsinline {poster_attr}></video>
+  <button id="unmuteBtn" onclick="unmute()">Click to Unmute</button>
+</div>
+<div id="err">
+  <div>Stream playback error — token may have expired or source is unavailable.</div>
+  <small>Reload the page to extract a fresh stream.</small>
+</div>
+<script>
+  const streamUrl = {json.dumps(proxied_stream_url)};
+  const isHls = {json.dumps(is_hls)};
+  const video = document.getElementById("v");
+  const errBox = document.getElementById("err");
+  const unmuteBtn = document.getElementById("unmuteBtn");
+  const badge = document.getElementById("badge");
+
+  setTimeout(() => {{ badge.style.opacity = "0"; }}, 3500);
+  function showError() {{ errBox.style.display = "flex"; }}
+  function unmute() {{ video.muted = false; unmuteBtn.style.display = "none"; }}
+
+  function tryAutoPlay() {{
+    const p = video.play();
+    if (p !== undefined) {{
+      p.then(() => {{
+        if (video.muted) unmuteBtn.style.display = "block";
+      }}).catch(() => {{
+        video.muted = true;
+        video.play().then(() => {{ unmuteBtn.style.display = "block"; }}).catch(() => {{}});
+      }});
+    }}
+  }}
+
+  if (isHls && window.Hls && Hls.isSupported()) {{
+    const hls = new Hls({{ enableWorker: true, lowLatencyMode: false, backBufferLength: 90 }});
+    hls.loadSource(streamUrl);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, tryAutoPlay);
+    hls.on(Hls.Events.ERROR, (_, data) => {{
+      if (data.fatal) {{
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else {{ hls.destroy(); showError(); }}
+      }}
+    }});
+  }} else {{
+    video.src = streamUrl;
+    video.addEventListener("loadedmetadata", tryAutoPlay);
+    video.onerror = showError;
+  }}
+</script>
+</body>
+</html>"""
+
+
+def attach_proxy_urls(result: dict) -> dict:
+    referer = result.get("player_page") or result.get("required_headers", {}).get("Referer", "")
+    proxied = build_proxy_url(result["raw_stream_url"], referer)
+    base = request.host_url.rstrip("/")
+    play_url = (
+        f"{base}/play?url={quote(result.get('player_page') or result['video_id'], safe='')}"
+        f"&provider={result['provider']}"
+    )
+    return {
+        **result,
+        "stream_url": proxied,
+        "play_url": play_url,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    quick_url = request.args.get("url")
+    if quick_url:
+        try:
+            res = attach_proxy_urls(extract_unified(quick_url, request.args.get("provider", "")))
+            return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+        except Exception as e:
+            return jsonify({"status": "error", "error": str(e)}), 502
+
+    base = request.host_url.rstrip("/")
+    return jsonify({
+        "service": "merged-dood-byse-server",
+        "status": "online",
+        "proxy_mode": "direct (single-IP same-IP streaming, zero ads)",
+        "providers": ["dood", "byse"],
+        "examples": [
+            f"{base}/play?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
+            f"{base}/play?url=https://dood.watch/e/yf1wzl7rq2yv",
+            f"{base}/extract?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
+            f"{base}/extract?url=https://dood.watch/e/yf1wzl7rq2yv",
+        ],
+    })
+
+
+@app.route("/health")
+@app.route("/healthz")
+def health():
+    return jsonify({"status": "healthy", "timestamp": time.time()})
+
+
+@app.route("/extract")
+def route_extract():
+    target = request.args.get("url") or request.args.get("id")
+    if not target:
+        return jsonify({"status": "error", "error": "Missing 'url' or 'id' query parameter"}), 400
+    try:
+        res = attach_proxy_urls(extract_unified(target, request.args.get("provider", "")))
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
+@app.route("/play")
+def route_play():
+    target = request.args.get("url") or request.args.get("id")
+    if not target:
+        return jsonify({"status": "error", "error": "Missing 'url' or 'id' query parameter"}), 400
+    try:
+        res = attach_proxy_urls(extract_unified(target, request.args.get("provider", "")))
+        return Response(render_player_html(res, res["stream_url"]), content_type="text/html")
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
+@app.route("/dood/<path:target>")
+def route_dood(target: str):
+    if target.startswith("https:/") and not target.startswith("https://"):
+        target = "https://" + target[7:]
+    elif target.startswith("http:/") and not target.startswith("http://"):
+        target = "http://" + target[6:]
+    try:
+        res = attach_proxy_urls(extract_dood(target))
+        return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
+@app.route("/byse/<path:target>")
+def route_byse(target: str):
+    if target.startswith("https:/") and not target.startswith("https://"):
+        target = "https://" + target[7:]
+    elif target.startswith("http:/") and not target.startswith("http://"):
+        target = "http://" + target[6:]
+    try:
+        res = attach_proxy_urls(extract_byse(target))
+        return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 502
+
+
+@app.route("/api/<path:query_id>")
+def route_api(query_id: str):
+    q = query_id.strip()
+    if q.startswith("https:/") and not q.startswith("https://"):
+        q = "https://" + q[7:]
+    elif q.startswith("http:/") and not q.startswith("http://"):
+        q = "http://" + q[6:]
+
+    prov = detect_provider(q)
+    if prov in ("byse", "dood") or q.startswith("http"):
+        try:
+            res = attach_proxy_urls(extract_unified(q, "" if prov == "auto" else prov))
+            return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+        except Exception as e:
+            return jsonify({"status": "error", "error": str(e)}), 502
+
+    entry = find_in_db(q)
+    if not entry:
+        if re.match(r"^[A-Za-z0-9]{8,20}$", q):
+            try:
+                res = attach_proxy_urls(extract_unified(q))
+                return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+            except Exception:
+                pass
+        return jsonify({"status": "error", "error": f"ID '{q}' not found in database"}), 404
+
+    hosts = supported_hosts_from_entry(entry)
+    if not hosts:
+        return jsonify({"status": "error", "error": "No Dood or Byse hosts found for this entry", "movie": entry}), 404
+
+    last_err = None
+    for host_prov, host_url in hosts:
+        try:
+            extracted = extract_unified(host_url, host_prov)
+            extracted["title"] = entry.get("title") or extracted.get("title")
+            extracted["tmdb_imdb"] = entry.get("tmdb/imdb")
+            extracted["host_used"] = host_url
+            res = attach_proxy_urls(extracted)
+            return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
+        except Exception as e:
+            last_err = e
+
+    return jsonify({"status": "error", "error": f"All hosts failed: {last_err}"}), 502
+
+
+@app.route("/proxy")
+def route_proxy():
+    target_url = request.args.get("url")
+    if not target_url:
+        return Response("Missing 'url' query parameter.", status=400)
+
+    target_url = unquote(target_url)
+    parsed = urlparse(target_url)
+    if parsed.scheme not in ("http", "https"):
+        return Response("Invalid URL scheme.", status=400)
+
+    referer = unquote(request.args.get("ref", ""))
+    req_headers = {"User-Agent": UA, "Accept": "*/*"}
+    if referer:
+        req_headers["Referer"] = referer
+    range_header = request.headers.get("Range")
+    if range_header:
+        req_headers["Range"] = range_header
+
+    try:
+        sess = _build_session("requests")
+        upstream = sess.get(
+            target_url,
+            headers=req_headers,
+            stream=True,
+            timeout=(10, 30),
+            allow_redirects=True,
+        )
+
+        content_type = upstream.headers.get("Content-Type", "")
+        final_url = upstream.url or target_url
+        is_m3u8 = (
+            "mpegurl" in content_type.lower()
+            or final_url.split("?")[0].lower().endswith(".m3u8")
+        )
+
+        if is_m3u8:
+            text = upstream.text
+            upstream.close()
+            if text.lstrip().startswith("#EXTM3U"):
+                rewritten = rewrite_m3u8(text, final_url, referer)
+                return Response(
+                    rewritten,
+                    status=200,
+                    headers={
+                        "Content-Type": "application/vnd.apple.mpegurl",
+                        "Cache-Control": "no-cache",
+                    },
+                )
+            return Response(text, status=upstream.status_code, content_type=content_type or "text/plain")
+
+        resp_headers = {
+            "Content-Type": content_type or "application/octet-stream",
+            "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
+            "Cache-Control": "no-cache",
+        }
+        for h in ("Content-Length", "Content-Range", "ETag", "Last-Modified"):
+            if h in upstream.headers:
+                resp_headers[h] = upstream.headers[h]
+
+        def generate():
+            try:
+                for chunk in upstream.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                upstream.close()
+
+        return Response(
+            stream_with_context(generate()),
+            status=upstream.status_code,
+            headers=resp_headers,
+            direct_passthrough=True,
+        )
+    except Exception as e:
+        logger.error(f"Proxy error for {target_url}: {e}")
+        return Response(f"Proxy error: {e}", status=502)
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "7860"))
+    logger.info(f"Starting merged Dood + Byse server on :{port} (direct single-IP mode)")
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
