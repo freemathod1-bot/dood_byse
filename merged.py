@@ -130,8 +130,23 @@ PROXY_RAW_LIST: List[str] = [
 ]
 
 
+# Optional alternative proxies via env vars:
+#   WARP_PROXY=socks5h://127.0.0.1:40000   (Cloudflare WARP / wireproxy local SOCKS5)
+#   EXTRA_PROXIES=socks5h://host:port,http://user:pass@host:port
+WARP_PROXY = os.getenv("WARP_PROXY", "").strip()
+EXTRA_PROXIES = os.getenv("EXTRA_PROXIES", "").strip()
+
+
 def _parse_proxy(raw: str) -> Optional[Tuple[str, str]]:
-    parts = raw.strip().split(":")
+    s = raw.strip()
+    if not s:
+        return None
+    # Full URL format: http://, https://, socks5://, socks5h://
+    if "://" in s:
+        parsed = urlparse(s)
+        label = f"{parsed.scheme}://{parsed.hostname}:{parsed.port}" if parsed.port else f"{parsed.scheme}://{parsed.hostname}"
+        return s, label
+    parts = s.split(":")
     if len(parts) < 2:
         return None
     host, port = parts[0], parts[1]
@@ -142,15 +157,24 @@ def _parse_proxy(raw: str) -> Optional[Tuple[str, str]]:
     return f"http://{host}:{port}", f"{host}:{port}"
 
 
+_all_raw_proxies: List[str] = list(PROXY_RAW_LIST)
+if WARP_PROXY:
+    _all_raw_proxies.append(WARP_PROXY)
+if EXTRA_PROXIES:
+    _all_raw_proxies.extend(p.strip() for p in EXTRA_PROXIES.split(",") if p.strip())
+
 PARSED_PROXIES: List[Tuple[str, str]] = [
-    p for p in (_parse_proxy(r) for r in PROXY_RAW_LIST) if p is not None
+    p for p in (_parse_proxy(r) for r in _all_raw_proxies) if p is not None
 ]
 
 
-def _shuffled_proxy_indices() -> List[int]:
-    idxs = list(range(len(PARSED_PROXIES)))
-    random.shuffle(idxs)
-    return idxs
+def _candidate_proxy_indices(primary_limit: int = 4) -> List[int]:
+    """Shuffles primary proxies first, then appends WARP / EXTRA_PROXIES as alternatives."""
+    primary_count = min(len(PROXY_RAW_LIST), len(PARSED_PROXIES))
+    primary = list(range(primary_count))
+    random.shuffle(primary)
+    alternatives = list(range(primary_count, len(PARSED_PROXIES)))
+    return primary[:primary_limit] + alternatives
 
 _db: list = []
 _db_lock = threading.Lock()
@@ -302,8 +326,8 @@ def extract_byse(url_or_id: str, retries: int = 2) -> dict:
     player_url = f"https://{BYSE_CANONICAL}/e/{vid}"
     last_err = None
 
-    # Try up to 3 proxies first, then direct fallback
-    candidates: List[Optional[int]] = _shuffled_proxy_indices()[:3] + [None]
+    # Try primary proxies, then WARP / EXTRA_PROXIES alternatives, then direct fallback
+    candidates: List[Optional[int]] = _candidate_proxy_indices(primary_limit=3) + [None]
 
     for px_idx in candidates:
         for engine in ("cloudscraper", "requests"):
@@ -397,8 +421,8 @@ def extract_dood(url_or_id: str) -> dict:
     html_text = None
     used_px: Optional[int] = None
 
-    # 1. Try residential/dedicated proxy pool first (required on Render/cloud IPs)
-    for px_idx in _shuffled_proxy_indices()[:4]:
+    # 1. Try primary proxy pool, then WARP / EXTRA_PROXIES alternatives
+    for px_idx in _candidate_proxy_indices(primary_limit=4):
         for engine in ("cloudscraper", "requests"):
             if engine == "cloudscraper" and cloudscraper is None:
                 continue
