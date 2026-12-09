@@ -249,6 +249,8 @@ def detect_provider(url_or_id: str, explicit: str = "") -> str:
         return "vids_st"
     if hint == "streamplay":
         return "streamplay"
+    if hint in ("streamwish", "wish", "vibuxer", "hglink"):
+        return "streamwish"
     if hint == "direct":
         return "direct"
 
@@ -274,6 +276,8 @@ def detect_provider(url_or_id: str, explicit: str = "") -> str:
         return "vids_st"
     if any(h in lower for h in ("streamplay.to", "straemplay.org")):
         return "streamplay"
+    if any(h in lower for h in ("streamwish.", "vibuxer.com", "hglink.to", "dhcplay.com", "strwish.com", "awish.pro", "dwish.pro", "hlswish.com", "embedwish.com", "sfastwish.com", "flaswish.com", "cdnwish.com", "wishembed.pro")):
+        return "streamwish"
     if any(alias in lower for alias in BYSE_ALIASES):
         return "byse"
     if any(h in lower for h in DOOD_HOST_HINTS):
@@ -1096,12 +1100,88 @@ def extract_vids_st(url_or_id: str) -> dict:
     raise RuntimeError(f"vids.st extraction failed for {vid}: {last_err}")
 
 
+STREAMWISH_MIRRORS: List[str] = [
+    "vibuxer.com",
+    "dhcplay.com",
+    "strwish.com",
+    "awish.pro",
+    "dwish.pro",
+    "hlswish.com",
+    "embedwish.com",
+    "sfastwish.com",
+    "flaswish.com",
+    "cdnwish.com",
+    "streamwish.to",
+    "streamwish.com",
+]
+
+
+def extract_streamwish(url_or_id: str) -> dict:
+    """Extract StreamWish HLS stream across active mirrors (direct-first -> proxy fallback)."""
+    vid = extract_video_id(url_or_id)
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            for mirror in STREAMWISH_MIRRORS:
+                target = f"https://{mirror}/e/{vid}"
+                try:
+                    r = session.get(target, timeout=(6, 12), allow_redirects=True)
+                    if r.status_code != 200 or len(r.text) < 1500:
+                        continue
+                    final_url = str(r.url)
+                    unpacked = _unpack_packer(r.text)
+                    m3u8 = None
+                    for area in (unpacked, r.text):
+                        if not area:
+                            continue
+                        # Match full URL or relative HLS path (e.g. "/stream/.../master.m3u8")
+                        m = re.search(r"https?://[^\"'\s<>\\]+\.m3u8[^\"'\s<>\\]*", area, re.IGNORECASE)
+                        if m:
+                            m3u8 = m.group(0)
+                            break
+                        m_rel = re.search(r"['\"](/[^\"'\s<>\\]+\.m3u8[^\"'\s<>\\]*)['\"]", area, re.IGNORECASE)
+                        if m_rel:
+                            m3u8 = urljoin(final_url, m_rel.group(1))
+                            break
+                    if not m3u8:
+                        continue
+
+                    parsed = urlparse(final_url)
+                    origin_ref = f"{parsed.scheme}://{parsed.netloc}/"
+                    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", r.text, re.IGNORECASE)
+                    title = title_m.group(1).strip() if title_m and title_m.group(1).strip() else vid
+
+                    return {
+                        "status": "success",
+                        "provider": "streamwish",
+                        "type": "hls",
+                        "container": "application/vnd.apple.mpegurl",
+                        "video_id": vid,
+                        "title": title,
+                        "mirror": origin_ref.rstrip("/"),
+                        "player_page": final_url,
+                        "raw_stream_url": m3u8,
+                        "proxy_index": px_idx,
+                        "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                        "required_headers": {"User-Agent": UA, "Referer": origin_ref},
+                    }
+                except Exception as err:
+                    last_err = err
+    raise RuntimeError(f"StreamWish extraction failed for {vid}: {last_err}")
+
+
 def extract_unified(url_or_id: str, explicit_provider: str = "") -> dict:
     provider = detect_provider(url_or_id, explicit_provider)
     if provider == "vidara":
         return extract_vidara(url_or_id)
     if provider == "lulustream":
         return extract_lulu(url_or_id)
+    if provider == "streamwish":
+        return extract_streamwish(url_or_id)
     if provider == "streamruby":
         return _extract_jwplayer_m3u8("streamruby", url_or_id)
     if provider == "vidmoly":
@@ -1198,15 +1278,16 @@ def supported_hosts_from_entry(entry: dict) -> List[Tuple[str, str]]:
         "vidara": 0,
         "lulustream": 1,
         "streamruby": 2,
-        "vidmoly": 3,
-        "voe": 4,
-        "savefiles": 5,
-        "mixdrop": 6,
-        "streamtape": 7,
-        "vids_st": 8,
-        "streamplay": 9,
-        "byse": 10,
-        "dood": 11,
+        "streamwish": 3,
+        "vidmoly": 4,
+        "voe": 5,
+        "savefiles": 6,
+        "mixdrop": 7,
+        "streamtape": 8,
+        "vids_st": 9,
+        "streamplay": 10,
+        "byse": 11,
+        "dood": 12,
     }
     hosts: List[Tuple[str, str]] = []
     for v in entry.values():
@@ -1376,7 +1457,7 @@ def index():
         "proxies_configured": len(PARSED_PROXIES),
         "providers": [
             "dood", "byse", "vidara", "lulustream",
-            "streamruby", "voe", "mixdrop", "streamtape",
+            "streamruby", "streamwish", "voe", "mixdrop", "streamtape",
             "vidmoly", "savefiles", "vids_st", "streamplay", "direct",
         ],
         "examples": [
