@@ -233,6 +233,22 @@ def detect_provider(url_or_id: str, explicit: str = "") -> str:
         return "vidara"
     if hint in ("lulu", "lulustream", "lplaygo"):
         return "lulustream"
+    if hint == "streamruby":
+        return "streamruby"
+    if hint == "voe":
+        return "voe"
+    if hint == "mixdrop":
+        return "mixdrop"
+    if hint in ("streamtape", "advtpe"):
+        return "streamtape"
+    if hint == "vidmoly":
+        return "vidmoly"
+    if hint == "savefiles":
+        return "savefiles"
+    if hint in ("vids_st", "vidsst", "vids.st"):
+        return "vids_st"
+    if hint == "streamplay":
+        return "streamplay"
     if hint == "direct":
         return "direct"
 
@@ -242,6 +258,22 @@ def detect_provider(url_or_id: str, explicit: str = "") -> str:
         return "vidara"
     if LULU_RE.search(raw) or any(h in lower for h in ("lulustream.com", "lplaygo.com", "luluvdo.com", "lulu.st")):
         return "lulustream"
+    if any(h in lower for h in ("streamruby.com", "rubystm.com", "rubyvidhub.com", "stmruby.com")):
+        return "streamruby"
+    if any(h in lower for h in ("voe.sx", "voe-unblock", "loritrainingstate.com")):
+        return "voe"
+    if any(h in lower for h in ("mixdrop.", "mxdrop.", "mdy48tn97.com")):
+        return "mixdrop"
+    if any(h in lower for h in ("advtpe.com", "streamtape.", "shavetape.", "tapepops.", "adblocktape.")):
+        return "streamtape"
+    if any(h in lower for h in ("vidmoly.biz", "vidmoly.to", "vidmoly.net", "vidmoly.me")):
+        return "vidmoly"
+    if "savefiles.com" in lower:
+        return "savefiles"
+    if "vids.st" in lower:
+        return "vids_st"
+    if any(h in lower for h in ("streamplay.to", "straemplay.org")):
+        return "streamplay"
     if any(alias in lower for alias in BYSE_ALIASES):
         return "byse"
     if any(h in lower for h in DOOD_HOST_HINTS):
@@ -715,12 +747,377 @@ def extract_direct_media(url: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Additional Host Extractors (Direct-First -> Proxy Fallback)
+#   StreamRuby, VOE, MixDrop, Streamtape/Advtpe, Vidmoly, SaveFiles, Vids.st, StreamPlay
+# ---------------------------------------------------------------------------
+
+def _direct_then_proxy_candidates(primary_limit: int = 3) -> List[Optional[int]]:
+    return [None] + _candidate_proxy_indices(primary_limit=primary_limit)
+
+
+def _decode_voe_payload(encoded: str) -> dict:
+    rot = []
+    for ch in encoded:
+        o = ord(ch)
+        if 65 <= o <= 90:
+            rot.append(chr((o - 65 + 13) % 26 + 65))
+        elif 97 <= o <= 122:
+            rot.append(chr((o - 97 + 13) % 26 + 97))
+        else:
+            rot.append(ch)
+    s1 = "".join(rot)
+    for tok in ("@$", "^^", "~@", "%?", "*~", "!!", "#&"):
+        s1 = s1.replace(tok, "")
+    s3 = base64.b64decode(s1 + "=" * (-len(s1) % 4)).decode("utf-8", errors="replace")
+    s4 = "".join(chr(ord(c) - 3) for c in s3)
+    s5 = s4[::-1]
+    s6 = base64.b64decode(s5 + "=" * (-len(s5) % 4)).decode("utf-8")
+    return json.loads(s6)
+
+
+def extract_voe(url_or_id: str) -> dict:
+    target = url_or_id.strip()
+    if not target.startswith("http"):
+        target = f"https://voe.sx/e/{extract_video_id(target)}"
+    vid = extract_video_id(target)
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                r1 = session.get(target, timeout=(8, 15), allow_redirects=True)
+                r1.raise_for_status()
+                html_text = r1.text
+                final_url = str(r1.url)
+
+                loc = re.search(r"window\.location\.href\s*=\s*['\"](https?://[^'\"]+)['\"]", html_text)
+                if loc:
+                    r2 = session.get(loc.group(1), headers={"Referer": final_url}, timeout=(8, 15), allow_redirects=True)
+                    r2.raise_for_status()
+                    html_text = r2.text
+                    final_url = str(r2.url)
+
+                m = re.search(
+                    r'<script[^>]*type=["\']application/json["\'][^>]*>\s*\[\s*"([^"]+)"\s*\]\s*</script>',
+                    html_text,
+                    re.IGNORECASE,
+                )
+                if not m:
+                    raise RuntimeError("VOE encoded JSON script not found")
+
+                voe_data = _decode_voe_payload(m.group(1))
+                stream_url = voe_data.get("source") or voe_data.get("direct_access_url")
+                if not stream_url:
+                    raise RuntimeError("VOE payload missing source URL")
+
+                parsed = urlparse(final_url)
+                origin_ref = f"{parsed.scheme}://{parsed.netloc}/"
+                is_hls = ".m3u8" in stream_url.lower()
+
+                return {
+                    "status": "success",
+                    "provider": "voe",
+                    "type": "hls" if is_hls else "mp4",
+                    "container": "application/vnd.apple.mpegurl" if is_hls else "video/mp4",
+                    "video_id": vid,
+                    "title": voe_data.get("title") or vid,
+                    "poster_url": voe_data.get("thumbnail"),
+                    "player_page": final_url,
+                    "raw_stream_url": stream_url,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {"User-Agent": UA, "Referer": origin_ref},
+                }
+            except Exception as err:
+                last_err = err
+    raise RuntimeError(f"VOE extraction failed for {vid}: {last_err}")
+
+
+def extract_mixdrop(url_or_id: str) -> dict:
+    target = url_or_id.strip()
+    if not target.startswith("http"):
+        target = f"https://mixdrop.ag/e/{extract_video_id(target)}"
+    vid = extract_video_id(target)
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                r = session.get(target, timeout=(8, 15), allow_redirects=True)
+                r.raise_for_status()
+                final_url = str(r.url)
+                unpacked = _unpack_packer(r.text) or r.text
+
+                m = re.search(r'MDCore\.wurl\s*=\s*["\']([^"\']+)["\']', unpacked)
+                if not m:
+                    m = re.search(r'(?:https?:)?//[^"\'\s<>\\]+\.mp4[^"\'\s<>\\]*', unpacked, re.IGNORECASE)
+                if not m:
+                    raise RuntimeError("MixDrop MP4 URL not found")
+
+                stream_url = m.group(1) if m.lastindex else m.group(0)
+                if stream_url.startswith("//"):
+                    stream_url = "https:" + stream_url
+
+                parsed = urlparse(final_url)
+                origin_ref = f"{parsed.scheme}://{parsed.netloc}/"
+
+                return {
+                    "status": "success",
+                    "provider": "mixdrop",
+                    "type": "mp4",
+                    "container": "video/mp4",
+                    "video_id": vid,
+                    "title": vid,
+                    "player_page": final_url,
+                    "raw_stream_url": stream_url,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {"User-Agent": UA, "Referer": origin_ref},
+                }
+            except Exception as err:
+                last_err = err
+    raise RuntimeError(f"MixDrop extraction failed for {vid}: {last_err}")
+
+
+def _eval_streamtape_robotlink(html_text: str) -> Optional[str]:
+    m = re.search(
+        r"document\.getElementById\(['\"]robotlink['\"]\)\.innerHTML\s*=\s*['\"]([^'\"]+)['\"]\s*\+\s*(?:''\s*\+\s*)?\(['\"]([^'\"]+)['\"]\)((?:\.substring\(\d+\))+)",
+        html_text,
+    )
+    if not m:
+        return None
+    prefix, part, subs = m.group(1), m.group(2), m.group(3)
+    for n in re.findall(r"\.substring\((\d+)\)", subs):
+        part = part[int(n):]
+    url = prefix + part
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("/"):
+        url = "https:/" + url
+    if "stream=1" not in url:
+        url += "&stream=1"
+    return url
+
+
+def extract_streamtape(url_or_id: str) -> dict:
+    target = url_or_id.strip()
+    if not target.startswith("http"):
+        target = f"https://advtpe.com/e/{extract_video_id(target)}/"
+    vid = extract_video_id(target)
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                r = session.get(target, timeout=(8, 15), allow_redirects=True)
+                r.raise_for_status()
+                final_url = str(r.url)
+                stream_url = _eval_streamtape_robotlink(r.text)
+                if not stream_url:
+                    raise RuntimeError("Streamtape/Advtpe robotlink not found")
+
+                title_m = re.search(r"<meta[^>]*name=['\"]og:title['\"][^>]*content=['\"]([^'\"]+)['\"]", r.text, re.IGNORECASE)
+                title = title_m.group(1).strip() if title_m else vid
+
+                return {
+                    "status": "success",
+                    "provider": "streamtape",
+                    "type": "mp4",
+                    "container": "video/mp4",
+                    "video_id": vid,
+                    "title": title,
+                    "player_page": final_url,
+                    "raw_stream_url": stream_url,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {"User-Agent": UA, "Referer": final_url},
+                }
+            except Exception as err:
+                last_err = err
+    raise RuntimeError(f"Streamtape/Advtpe extraction failed for {vid}: {last_err}")
+
+
+def _extract_jwplayer_m3u8(provider: str, url: str) -> dict:
+    """Shared direct-first extractor for StreamRuby, Vidmoly, and StreamPlay."""
+    vid = extract_video_id(url)
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                r = session.get(url, timeout=(8, 15), allow_redirects=True)
+                r.raise_for_status()
+                final_url = str(r.url)
+                html_text = r.text
+                if len(html_text.strip()) < 64 and "not found" in html_text.lower():
+                    raise RuntimeError(f"{provider}: file not found")
+
+                unpacked = _unpack_packer(html_text)
+                m3u8 = None
+                for area in (html_text, unpacked):
+                    if not area:
+                        continue
+                    m = re.search(r"https?://[^\"'\s<>\\]+\.m3u8[^\"'\s<>\\]*", area, re.IGNORECASE)
+                    if m:
+                        m3u8 = m.group(0)
+                        break
+                if not m3u8:
+                    raise RuntimeError(f"No master.m3u8 found in {provider} page")
+
+                title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", html_text, re.IGNORECASE)
+                title = title_m.group(1).strip() if title_m and title_m.group(1).strip() else vid
+                parsed = urlparse(final_url)
+                origin_ref = f"{parsed.scheme}://{parsed.netloc}/"
+
+                return {
+                    "status": "success",
+                    "provider": provider,
+                    "type": "hls",
+                    "container": "application/vnd.apple.mpegurl",
+                    "video_id": vid,
+                    "title": title,
+                    "player_page": final_url,
+                    "raw_stream_url": m3u8,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {"User-Agent": UA, "Referer": origin_ref},
+                }
+            except Exception as err:
+                last_err = err
+    raise RuntimeError(f"{provider} extraction failed for {vid}: {last_err}")
+
+
+def extract_savefiles(url_or_id: str) -> dict:
+    target = url_or_id.strip()
+    vid = extract_video_id(target)
+    player_url = target if target.startswith("http") else f"https://savefiles.com/e/{vid}"
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                r = session.post(
+                    "https://savefiles.com/dl",
+                    data={"op": "embed", "file_code": vid, "auto": "1", "referer": ""},
+                    headers={"Referer": player_url, "Origin": "https://savefiles.com"},
+                    timeout=(8, 15),
+                )
+                r.raise_for_status()
+                unpacked = _unpack_packer(r.text)
+                m3u8 = None
+                for area in (r.text, unpacked):
+                    if not area:
+                        continue
+                    m = re.search(r"https?://[^\"'\s<>\\]+\.m3u8[^\"'\s<>\\]*", area, re.IGNORECASE)
+                    if m:
+                        m3u8 = m.group(0)
+                        break
+                if not m3u8:
+                    raise RuntimeError("No master.m3u8 found in SaveFiles /dl response")
+
+                return {
+                    "status": "success",
+                    "provider": "savefiles",
+                    "type": "hls",
+                    "container": "application/vnd.apple.mpegurl",
+                    "video_id": vid,
+                    "title": vid,
+                    "player_page": player_url,
+                    "raw_stream_url": m3u8,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {"User-Agent": UA, "Referer": "https://savefiles.com/"},
+                }
+            except Exception as err:
+                last_err = err
+    raise RuntimeError(f"SaveFiles extraction failed for {vid}: {last_err}")
+
+
+def extract_vids_st(url_or_id: str) -> dict:
+    target = url_or_id.strip()
+    vid = extract_video_id(target)
+    player_url = target if target.startswith("http") else f"https://vids.st/e/{vid}"
+    last_err = None
+
+    for px_idx in _direct_then_proxy_candidates(3):
+        for engine in ("cloudscraper", "requests"):
+            if engine == "cloudscraper" and cloudscraper is None:
+                continue
+            session = _build_session(engine, proxy_index=px_idx)
+            try:
+                r = session.get(player_url, timeout=(8, 15), allow_redirects=True)
+                r.raise_for_status()
+                html_text = r.text
+                final_url = str(r.url)
+
+                url_m = re.search(r'const\s+url\s*=\s*"([^"]+)"', html_text)
+                if not url_m:
+                    raise RuntimeError("vids.st const url not found")
+                stream_url = url_m.group(1).replace("\\/", "/")
+
+                poster_m = re.search(r'const\s+poster\s*=\s*"([^"]+)"', html_text)
+                poster = poster_m.group(1).replace("\\/", "/") if poster_m else None
+                title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", html_text, re.IGNORECASE)
+                title = title_m.group(1).strip() if title_m else vid
+                is_hls = ".m3u8" in stream_url.lower()
+
+                return {
+                    "status": "success",
+                    "provider": "vids_st",
+                    "type": "hls" if is_hls else "mp4",
+                    "container": "application/vnd.apple.mpegurl" if is_hls else "video/mp4",
+                    "video_id": vid,
+                    "title": title,
+                    "poster_url": poster,
+                    "player_page": final_url,
+                    "raw_stream_url": stream_url,
+                    "proxy_index": px_idx,
+                    "proxy_used": PARSED_PROXIES[px_idx][1] if px_idx is not None else "direct",
+                    "required_headers": {"User-Agent": UA, "Referer": "https://vids.st/"},
+                }
+            except Exception as err:
+                last_err = err
+    raise RuntimeError(f"vids.st extraction failed for {vid}: {last_err}")
+
+
 def extract_unified(url_or_id: str, explicit_provider: str = "") -> dict:
     provider = detect_provider(url_or_id, explicit_provider)
     if provider == "vidara":
         return extract_vidara(url_or_id)
     if provider == "lulustream":
         return extract_lulu(url_or_id)
+    if provider == "streamruby":
+        return _extract_jwplayer_m3u8("streamruby", url_or_id)
+    if provider == "vidmoly":
+        return _extract_jwplayer_m3u8("vidmoly", url_or_id)
+    if provider == "streamplay":
+        return _extract_jwplayer_m3u8("streamplay", url_or_id)
+    if provider == "voe":
+        return extract_voe(url_or_id)
+    if provider == "mixdrop":
+        return extract_mixdrop(url_or_id)
+    if provider == "streamtape":
+        return extract_streamtape(url_or_id)
+    if provider == "savefiles":
+        return extract_savefiles(url_or_id)
+    if provider == "vids_st":
+        return extract_vids_st(url_or_id)
     if provider == "direct":
         return extract_direct_media(url_or_id)
     if provider == "byse":
@@ -797,7 +1194,20 @@ def find_in_db(query_id: str) -> Optional[dict]:
 
 
 def supported_hosts_from_entry(entry: dict) -> List[Tuple[str, str]]:
-    priority = {"vidara": 0, "lulustream": 1, "byse": 2, "dood": 3}
+    priority = {
+        "vidara": 0,
+        "lulustream": 1,
+        "streamruby": 2,
+        "vidmoly": 3,
+        "voe": 4,
+        "savefiles": 5,
+        "mixdrop": 6,
+        "streamtape": 7,
+        "vids_st": 8,
+        "streamplay": 9,
+        "byse": 10,
+        "dood": 11,
+    }
     hosts: List[Tuple[str, str]] = []
     for v in entry.values():
         if isinstance(v, str) and v.startswith("http"):
@@ -961,16 +1371,20 @@ def index():
 
     base = _external_base_url()
     return jsonify({
-        "service": "merged-dood-byse-vidara-lulu-server",
+        "service": "merged-universal-stream-server",
         "status": "online",
         "proxies_configured": len(PARSED_PROXIES),
-        "providers": ["dood", "byse", "vidara", "lulustream", "direct"],
+        "providers": [
+            "dood", "byse", "vidara", "lulustream",
+            "streamruby", "voe", "mixdrop", "streamtape",
+            "vidmoly", "savefiles", "vids_st", "streamplay", "direct",
+        ],
         "examples": [
             f"{base}/play?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
             f"{base}/play?url=https://dood.watch/e/yf1wzl7rq2yv",
-            f"{base}/play?url=https://vidara.so/v/<code>",
-            f"{base}/play?url=https://lulustream.com/e/<code>",
-            f"{base}/extract?url=https://bysejikuar.com/e/8qdz2dlnzzv7/",
+            f"{base}/play?url=https://voe.sx/e/rmibbiuz1bmp",
+            f"{base}/play?url=https://streamruby.com/embed-sj5uzlc0r8kl.html",
+            f"{base}/play?url=https://mixdrop.ag/e/gn6mr3wnin4rz7",
         ],
     })
 
@@ -1061,7 +1475,7 @@ def route_api(query_id: str):
         q = "http://" + q[6:]
 
     prov = detect_provider(q)
-    if prov in ("vidara", "lulustream", "direct", "byse", "dood") or q.startswith("http"):
+    if prov != "auto" or q.startswith("http"):
         try:
             res = attach_proxy_urls(extract_unified(q, "" if prov == "auto" else prov))
             return Response(render_player_html(res, res["stream_url"]), content_type="text/html") if wants_html() else jsonify(res)
